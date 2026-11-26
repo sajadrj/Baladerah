@@ -1,0 +1,88 @@
+package ir.sajadrj.jadehyar.data.remote
+
+import kotlinx.serialization.Serializable
+import retrofit2.http.GET
+import retrofit2.http.Path
+import retrofit2.http.Query
+
+// ۱. سرویس جستجوی مکان و آدرس مبتنی بر OpenStreetMap (Photon)
+interface PhotonApi {
+    @GET("api/")
+    suspend fun searchPlaces(
+        @Query("q") query: String,
+        @Query("lat") lat: Double,
+        @Query("lon") lon: Double,
+        @Query("limit") limit: Int = 6
+    ): PhotonResponse
+}
+
+@Serializable
+data class PhotonResponse(
+    val features: List<PhotonFeature> = emptyList()
+)
+
+@Serializable
+data class PhotonFeature(
+    val geometry: PhotonGeometry,
+    val properties: PhotonProperties
+)
+
+@Serializable
+data class PhotonGeometry(
+    val coordinates: List<Double> // [lng, lat]
+)
+
+@Serializable
+data class PhotonProperties(
+    val name: String? = null,
+    val city: String? = null,
+    val state: String? = null,
+    val street: String? = null
+)
+
+// ۲. موتور مسیریابی متن‌باز OSRM
+interface OsrmApi {
+    @GET("route/v1/driving/{coordinates}")
+    suspend fun getRoute(
+        @Path("coordinates") coordinates: String, // "startLng,startLat;endLng,endLat"
+        @Query("overview") overview: String = "full",
+        @Query("geometries") geometries: String = "geojson",
+        @Query("steps") steps: Boolean = true
+    ): OsrmResponse
+}
+
+@Serializable
+data class OsrmResponse(
+    val routes: List<OsrmRoute> = emptyList()
+)
+
+@Serializable
+data class OsrmRoute(
+    val distance: Double, // متر
+    val duration: Double, // ثانیه
+    val geometry: OsrmGeometry,
+    val legs: List<OsrmLeg> = emptyList()
+)
+
+@Serializable
+data class OsrmGeometry(
+    val coordinates: List<List<Double>> // [[lng, lat], ...]
+)
+
+@Serializable
+data class OsrmLeg(
+    val steps: List<OsrmStep> = emptyList()
+)
+
+@Serializable
+data class OsrmStep(
+    val distance: Double,
+    val name: String = "",
+    val maneuver: OsrmManeuver
+)
+
+@Serializable
+data class OsrmManeuver(
+    val type: String, // turn, depart, arrive, roundabout, ...
+    val modifier: String? = null // left, right, straight, ...
+)
