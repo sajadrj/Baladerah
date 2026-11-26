@@ -12,7 +12,8 @@ interface PhotonApi {
         @Query("q") query: String,
         @Query("lat") lat: Double,
         @Query("lon") lon: Double,
-        @Query("limit") limit: Int = 6
+        @Query("lang") lang: String = "fa",
+        @Query("limit") limit: Int = 8
     ): PhotonResponse
 }
 
