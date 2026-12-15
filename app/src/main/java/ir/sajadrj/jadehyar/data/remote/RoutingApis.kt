@@ -12,7 +12,7 @@ interface PhotonApi {
         @Query("q") query: String,
         @Query("lat") lat: Double,
         @Query("lon") lon: Double,
-        @Query("lang") lang: String = "fa",
+        @Query("lang") lang: String? = null,
         @Query("limit") limit: Int = 8
     ): PhotonResponse
 }
@@ -85,5 +85,6 @@ data class OsrmStep(
 @Serializable
 data class OsrmManeuver(
     val type: String, // turn, depart, arrive, roundabout, ...
+    val location: List<Double> = emptyList(),
     val modifier: String? = null // left, right, straight, ...
 )

@@ -1,13 +1,22 @@
 package ir.sajadrj.jadehyar.ui.dashboard
 
+import ir.sajadrj.jadehyar.offline.*
+import ir.sajadrj.jadehyar.BuildConfig
+import okhttp3.OkHttpClient
+import kotlinx.coroutines.CancellationException
 import android.annotation.SuppressLint
 import android.content.Context
 import android.location.Location
+import android.location.LocationManager
+import android.location.LocationListener
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.SystemClock
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.google.android.gms.location.*
+
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import ir.sajadrj.jadehyar.data.remote.OverpassApi
@@ -35,11 +44,12 @@ enum class ThemeMode {
 }
 
 data class DashboardUiState(
+    val fixed: Boolean = false,
     val currentSpeedKmh: Int = 0,
     val speedLimitKmh: Int? = null,
     val streetName: String = "مسیر عمومی",
-    val lat: Double = 37.2808,
-    val lng: Double = 49.5832,
+    val lat: Double = 32.4,
+    val lng: Double = 53.7,
     val bearing: Float = 0f,
     val isNightMode: Boolean = false,
     val isManualNightMode: Boolean = false,
@@ -65,13 +75,84 @@ class DashboardViewModel @Inject constructor(
     private val overpassApi: OverpassApi,
     private val photonApi: PhotonApi,
     private val osrmApi: OsrmApi,
-    private val reportRepository: RoadReportRepository
+    client: OkHttpClient,
+    private val reports: dagger.Lazy<RoadReportRepository>
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(DashboardUiState(isNightMode = checkIsNightTime()))
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
-    private val fusedLocationClient = LocationServices.getFusedLocationProviderClient(context)
+    val reportsEnabled = BuildConfig.SUPABASE_URL.isNotBlank() && BuildConfig.SUPABASE_ANON_KEY.isNotBlank()
+    private val store = MapStore(context,client)
+    private val network = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val offline = MutableStateFlow(store.hasMap() &&
+        network.getNetworkCapabilities(network.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true)
+    val streets = MutableStateFlow<Streets?>(null)
+    val busy = MutableStateFlow(false)
+    val notice = MutableStateFlow("")
+    fun openMap(center: Point? = null) {
+        if (busy.value) return
+        if (center == null && !store.hasMap()) {
+            notice.value = "ابتدا «ذخیره محدوده» را بزنید و نقشهٔ اطراف خود را دانلود کنید."
+            return
+        }
+        busy.value = true
+        notice.value = ""
+        viewModelScope.launch {
+            try {
+                streets.value = if (center == null) store.load() else store.download(center)
+                switchMode(true)
+            } catch (e: Exception) {
+                notice.value = if (center == null) "خواندن نقشه ممکن نشد" else "دانلود انجام نشد. نقشهٔ قبلی محفوظ است."
+            } finally {
+                busy.value = false
+            }
+        }
+    }
+
+    fun switchMode(local: Boolean) {
+        if (local && streets.value == null) {
+            openMap()
+            return
+        }
+        if (offline.value == local) return
+        searchJob?.cancel()
+        cancelNavigation()
+        clearStatusToast()
+        if (local) reportJob?.cancel()
+        offline.value = local
+        if (!local && reportsEnabled) refreshReports()
+    }
+
+    fun stopTracking() {
+        manager.removeUpdates(listener)
+        expiry?.cancel()
+        _uiState.update { it.copy(fixed = false) }
+    }
+
+    private val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    private var expiry: Job? = null
+    private var lastGps = 0L
+    private val listener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - location.elapsedRealtimeNanos / 1_000_000 > 30_000) return
+            if (location.provider == LocationManager.GPS_PROVIDER) lastGps = now
+            else if (lastGps > 0 && now - lastGps < 10_000) return
+            expiry?.cancel()
+            expiry = viewModelScope.launch {
+                delay(30_000)
+                _uiState.update { it.copy(fixed = false, currentSpeedKmh = 0) }
+            }
+            handleNewLocation(location)
+        }
+        override fun onProviderDisabled(provider: String) {
+            if (!manager.isLocationEnabled) _uiState.update { it.copy(fixed = false, currentSpeedKmh = 0) }
+        }
+        override fun onProviderEnabled(provider: String) {}
+        @Deprecated("Legacy Android callback")
+        override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+    }
     private var lastRoadQueryTime = 0L
     private var lastVoiceAlertTime = 0L
     private var tts: TextToSpeech? = null
@@ -99,22 +180,20 @@ class DashboardViewModel @Inject constructor(
                 }
             }
         }
-        refreshReports()
-    }
-
-    private val locationCallback = object : LocationCallback() {
-        override fun onLocationResult(result: LocationResult) {
-            val location = result.lastLocation ?: return
-            handleNewLocation(location)
-        }
+        if (offline.value) openMap()
     }
 
     @SuppressLint("MissingPermission")
     fun startLocationTracking() {
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
-            .setMinUpdateIntervalMillis(500L)
-            .build()
-        fusedLocationClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+        refreshReports()
+        for (provider in listOf(LocationManager.GPS_PROVIDER,LocationManager.NETWORK_PROVIDER)) {
+            if (provider !in manager.allProviders) continue
+            try {
+                manager.requestLocationUpdates(provider,1000L,0f,listener,Looper.getMainLooper())
+            } catch (_: SecurityException) {
+                // Approximate permission may only allow the network provider.
+            }
+        }
     }
 
     private fun handleNewLocation(location: Location) {
@@ -130,6 +209,7 @@ class DashboardViewModel @Inject constructor(
 
         _uiState.update {
             it.copy(
+                fixed = true,
                 currentSpeedKmh = speedKmh,
                 lat = location.latitude,
                 lng = location.longitude,
@@ -139,11 +219,13 @@ class DashboardViewModel @Inject constructor(
             )
         }
 
+        if (offline.value) return
         if (overSpeed) {
             triggerSpeedWarning(limit!!)
         }
 
         if (_uiState.value.isNavigating) {
+            advanceRoute(Point(location.latitude,location.longitude))
             _uiState.value.activeReports.forEach { report ->
                 val reportId = report.id ?: return@forEach
                 if (!alertedReportIds.contains(reportId)) {
@@ -160,7 +242,7 @@ class DashboardViewModel @Inject constructor(
         }
 
         val now = System.currentTimeMillis()
-        if (now - lastRoadQueryTime > 8000L) {
+        if (now - lastRoadQueryTime > 60000L) {
             lastRoadQueryTime = now
             fetchRoadSpeedLimit(location.latitude, location.longitude)
         }
@@ -245,17 +327,25 @@ class DashboardViewModel @Inject constructor(
         }
     }
 
+    private var reportJob: Job? = null
     fun refreshReports() {
-        viewModelScope.launch {
-            val reports = reportRepository.fetchActiveReports()
-            _uiState.update { it.copy(activeReports = reports) }
+        if (!reportsEnabled || offline.value || reportJob?.isActive == true) return
+        reportJob = viewModelScope.launch {
+            try {
+                val items = reports.get().fetchActiveReports()
+                _uiState.update { it.copy(activeReports = items) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _uiState.update { it.copy(statusToast = "سرویس گزارش‌های جاده‌ای در دسترس نیست") }
+            }
         }
     }
 
     fun sendRoadReport(type: ReportType) {
         val current = _uiState.value
+        if (!current.fixed || offline.value) return
         viewModelScope.launch {
-            reportRepository.submitReport(type, current.lat, current.lng)
+            reports.get().submitReport(type, current.lat, current.lng)
                 .onSuccess {
                     _uiState.update { it.copy(statusToast = "گزارش «${type.titleFa}» ثبت شد") }
                     refreshReports()
@@ -297,10 +387,54 @@ class DashboardViewModel @Inject constructor(
         }
     }
 
+    private var steps = emptyList<OsrmStep>()
+    private var turnIndex = 1
+    private var announced = -1
+    private var secondsPerMeter = 0.0
+
+    private fun advanceRoute(position: Point) {
+        while (turnIndex < steps.size) {
+            val step = steps[turnIndex]
+            val location = step.maneuver.location
+            if (location.size < 2) return
+            val distance = position.distance(Point(location[1],location[0]))
+            if (distance < 22) {
+                turnIndex++
+                if (turnIndex == steps.size) {
+                    cancelNavigation()
+                    _uiState.update { it.copy(statusToast = "به نزدیکی مقصد رسیدید") }
+                }
+                continue
+            }
+            val en = _uiState.value.isEnglishVoice
+            val text = if (step.maneuver.type == "arrive") {
+                if (en) "Destination in ${distance.toInt()} meters" else "تا مقصد ${distance.toInt()} متر"
+            } else formatInstruction(step.copy(distance = distance),en)
+            val remaining = distance + steps.subList(turnIndex,steps.size).sumOf { it.distance }
+            _uiState.update { it.copy(nextManeuverText = text,
+                routeDistanceKm = (remaining/100).roundToInt()/10.0,
+                routeDurationMin = (remaining*secondsPerMeter/60).roundToInt().coerceAtLeast(1)) }
+            if (distance < 120 && announced != turnIndex) {
+                announced = turnIndex
+                tts?.speak(text,TextToSpeech.QUEUE_ADD,null,"turn_$turnIndex")
+            }
+            break
+        }
+    }
+
+    private var routing: Job? = null
+
     fun previewDestination(destLat: Double, destLng: Double, destName: String) {
         val current = _uiState.value
+        if (!current.fixed) {
+            _uiState.update { it.copy(statusToast = "برای مسیر آنلاین منتظر موقعیت بمانید یا مبدأ را در حالت آفلاین انتخاب کنید") }
+            return
+        }
+        searchJob?.cancel()
+        routing?.cancel()
         _uiState.update {
             it.copy(
+                routePoints = emptyList(), routeDistanceKm = null, routeDurationMin = null,
                 searchResults = emptyList(),
                 destinationLat = destLat,
                 destinationLng = destLng,
@@ -309,7 +443,7 @@ class DashboardViewModel @Inject constructor(
                 statusToast = "محاسبه پیش‌نمایش مسیر..."
             )
         }
-        viewModelScope.launch {
+        routing = viewModelScope.launch {
             try {
                 val coords = "${current.lng},${current.lat};$destLng,$destLat"
                 val response = osrmApi.getRoute(coords)
@@ -329,7 +463,11 @@ class DashboardViewModel @Inject constructor(
                 }
 
                 val points = route.geometry.coordinates.map { Pair(it[1], it[0]) }
-                val firstStep = route.legs.firstOrNull()?.steps?.getOrNull(1)
+                steps = route.legs.firstOrNull()?.steps.orEmpty()
+                secondsPerMeter = route.duration / route.distance.coerceAtLeast(1.0)
+                turnIndex = 1
+                announced = -1
+                val firstStep = steps.getOrNull(1)?.copy(distance = steps.first().distance)
                 val instruction = formatInstruction(firstStep, _uiState.value.isEnglishVoice)
 
                 _uiState.update {
@@ -342,6 +480,7 @@ class DashboardViewModel @Inject constructor(
                     )
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 _uiState.update {
                     it.copy(statusToast = "خطا در محاسبه مسیر")
                 }
@@ -350,6 +489,7 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun startTrip() {
+        if (_uiState.value.routePoints.size < 2) return
         _uiState.update { it.copy(isNavigating = true, statusToast = "سفر آغاز شد") }
         val name = _uiState.value.destinationName ?: "مقصد"
         val isEn = _uiState.value.isEnglishVoice
@@ -357,12 +497,10 @@ class DashboardViewModel @Inject constructor(
         tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "TRIP_START")
     }
 
-    fun startNavigationTo(destLat: Double, destLng: Double, destName: String) {
-        previewDestination(destLat, destLng, destName)
-        startTrip()
-    }
-
     fun cancelNavigation() {
+        steps = emptyList()
+        tts?.stop()
+        routing?.cancel()
         _uiState.update {
             it.copy(
                 routePoints = emptyList(),
@@ -409,7 +547,8 @@ class DashboardViewModel @Inject constructor(
     }
 
     override fun onCleared() {
-        fusedLocationClient.removeLocationUpdates(locationCallback)
+        manager.removeUpdates(listener)
+        expiry?.cancel()
         tts?.shutdown()
         super.onCleared()
     }

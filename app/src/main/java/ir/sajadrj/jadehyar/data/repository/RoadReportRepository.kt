@@ -5,6 +5,9 @@ import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.postgrest.from
 import ir.sajadrj.jadehyar.data.remote.ReportType
 import ir.sajadrj.jadehyar.data.remote.RoadReportDto
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -12,33 +15,23 @@ import javax.inject.Singleton
 class RoadReportRepository @Inject constructor(
     private val supabase: SupabaseClient
 ) {
-    private suspend fun ensureSession(): String? {
-        return try {
-            val user = supabase.auth.currentUserOrNull()
-            if (user != null) user.id
-            else {
-                supabase.auth.signInAnonymously()
-                supabase.auth.currentUserOrNull()?.id
-            }
-        } catch (_: Exception) {
-            null
-        }
+    private val sessionLock = Mutex()
+
+    private suspend fun ensureSession(): String = sessionLock.withLock {
+        val auth = supabase.auth
+        auth.awaitInitialization()
+        if (auth.currentUserOrNull() == null) auth.signInAnonymously()
+        checkNotNull(auth.currentUserOrNull()?.id) { "ورود مهمان انجام نشد" }
     }
 
     suspend fun fetchActiveReports(): List<RoadReportDto> {
-        return try {
-            supabase.from("road_reports")
-                .select()
-                .decodeList<RoadReportDto>()
-        } catch (_: Exception) {
-            emptyList()
-        }
+        ensureSession()
+        return supabase.from("road_reports").select().decodeList<RoadReportDto>()
     }
 
     suspend fun submitReport(type: ReportType, lat: Double, lng: Double): Result<Unit> {
         return try {
             val userId = ensureSession()
-                ?: return Result.failure(IllegalStateException("احراز هویت برقرار نشد"))
 
             val dto = RoadReportDto(
                 userId = userId,
@@ -49,6 +42,7 @@ class RoadReportRepository @Inject constructor(
             supabase.from("road_reports").insert(dto)
             Result.success(Unit)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }

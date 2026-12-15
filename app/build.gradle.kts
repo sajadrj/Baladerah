@@ -17,8 +17,8 @@ android {
         applicationId = "ir.sajadrj.jadehyar"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.2"
         val localProps = Properties()
         val localPropsFile = rootProject.file("local.properties")
         if (localPropsFile.exists()) {
@@ -64,7 +64,6 @@ dependencies {
 
     // MapLibre & GPS Location
     implementation(libs.maplibre.android)
-    implementation(libs.play.services.location)
 
     // Network & Overpass API
     implementation(libs.retrofit.core)

@@ -1,5 +1,8 @@
 package ir.sajadrj.jadehyar.ui.dashboard
 
+import ir.sajadrj.jadehyar.offline.OfflineMap
+import ir.sajadrj.jadehyar.offline.Point
+import androidx.activity.compose.BackHandler
 import android.Manifest
 import android.content.Context
 import android.graphics.Bitmap
@@ -7,6 +10,7 @@ import android.graphics.Canvas
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -59,13 +63,72 @@ import org.maplibre.android.style.layers.SymbolLayer
 fun DashboardScreen(
     viewModel: DashboardViewModel = hiltViewModel()
 ) {
+    val state by viewModel.uiState.collectAsState()
+    val local by viewModel.offline.collectAsState()
+    val owner = LocalLifecycleOwner.current
+    val ctx = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (it.values.any { granted -> granted }) viewModel.startLocationTracking()
+    }
+    val permissions = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+    var denied by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) != 0)
+            launcher.launch(permissions)
+    }
+    fun locate() {
+        when {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) != 0 -> {
+                if (denied) ctx.startActivity(android.content.Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:" + ctx.packageName)))
+                else { denied = true; launcher.launch(permissions) }
+            }
+            !(ctx.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager).isLocationEnabled ->
+                ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+            else -> viewModel.startLocationTracking()
+        }
+    }
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) viewModel.stopTracking()
+            if (event == Lifecycle.Event.ON_START &&
+                ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == 0
+            ) viewModel.startLocationTracking()
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    if (local) {
+        OfflineMap(viewModel,state)
+        return
+    }
     var currentScreen by remember { mutableStateOf("dashboard") }
+    BackHandler(currentScreen == "settings" || state.destinationName != null) {
+        if (currentScreen == "settings") currentScreen = "dashboard" else viewModel.cancelNavigation()
+    }
     if (currentScreen == "settings") {
         SettingsScreen(viewModel = viewModel, onBack = { currentScreen = "dashboard" })
         return
     }
-
-    val state by viewModel.uiState.collectAsState()
+    val busy by viewModel.busy.collectAsState()
+    val notice by viewModel.notice.collectAsState()
+    var download by remember { mutableStateOf<Point?>(null) }
+    download?.let { center ->
+        AlertDialog(onDismissRequest = { download = null },
+            title = { Text("ذخیرهٔ نقشهٔ آفلاین") },
+            text = { Text("محدودهٔ ۳ × ۳ کیلومتر اطراف مرکز نقشه به Overpass فرستاده می‌شود. دانلود موفق جای نقشهٔ ذخیره‌شدهٔ قبلی را می‌گیرد.") },
+            confirmButton = { Button(onClick = { download = null; viewModel.openMap(center) }) { Text("دانلود") } },
+            dismissButton = {
+                Row {
+                    if (state.fixed) TextButton(onClick = {
+                        download = null
+                        viewModel.openMap(Point(state.lat,state.lng))
+                    }) { Text("ذخیره اطراف من") }
+                    TextButton(onClick = { download = null }) { Text("لغو") }
+                }
+            })
+    }
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var lastAppliedNightMode by remember { mutableStateOf<Boolean?>(null) }
     var showReportSheet by remember { mutableStateOf(false) }
@@ -85,41 +148,25 @@ fun DashboardScreen(
     val dayStyleUrl = "https://tiles.openfreemap.org/styles/liberty"
     val nightStyleUrl = "https://tiles.openfreemap.org/styles/dark"
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { perms ->
-        if (perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        ) {
-            viewModel.startLocationTracking()
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        permissionLauncher.launch(
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            )
-        )
-    }
-
     // تغییر تم شب و روز نقشه همراه با تنظیم زبان فارسی
+    var styleReady by remember { mutableStateOf(false) }
     LaunchedEffect(state.isNightMode, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
         if (lastAppliedNightMode != state.isNightMode) {
             lastAppliedNightMode = state.isNightMode
             val styleUrl = if (state.isNightMode) nightStyleUrl else dayStyleUrl
+            styleReady = false
             map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
                 applyPersianLanguageToStyle(style)
+                styleReady = true
             }
         }
     }
 
     // حرکت نرم دوربین با مختصات و زاویه خودرو (فقط زمانی که حالت قفل روی لوکیشن فعال باشد)
-    LaunchedEffect(state.lat, state.lng, state.bearing, isTrackingUserLocation, mapLibreMap) {
+    LaunchedEffect(state.fixed, state.lat, state.lng, state.bearing, state.isNavigating, isTrackingUserLocation, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
-        if (isTrackingUserLocation && !state.isNavigating) {
+        if (isTrackingUserLocation && state.fixed && (state.isNavigating || state.routePoints.isEmpty())) {
             map.animateCamera(
                 CameraUpdateFactory.newCameraPosition(
                     CameraPosition.Builder()
@@ -153,8 +200,9 @@ fun DashboardScreen(
     val context = LocalContext.current
 
     // رسم مارکرهای موقعیت واقعی کاربر، گزارشات، مقصد و پولی‌لاین مسیر
-    LaunchedEffect(state.activeReports, state.routePoints, state.destinationLat, state.destinationLng, state.lat, state.lng, state.isNavigating, mapLibreMap) {
+    LaunchedEffect(styleReady, state.fixed, state.activeReports, state.routePoints, state.destinationLat, state.destinationLng, state.lat, state.lng, state.isNavigating, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
+        if (!styleReady) return@LaunchedEffect
         map.clear()
 
         // ۱. مارکر موقعیت من روی خود نقشه (شکل ماشین هنگام سفر)
@@ -169,7 +217,7 @@ fun DashboardScreen(
                 markerOptions.icon(icon)
             } catch (_: Exception) {}
         }
-        map.addMarker(markerOptions)
+        if (state.fixed) map.addMarker(markerOptions)
 
         // ۲. مارکرهای گزارشات جاده‌ای
         state.activeReports.forEach { report ->
@@ -206,18 +254,24 @@ fun DashboardScreen(
     var mapViewInstance by remember { mutableStateOf<MapView?>(null) }
 
     DisposableEffect(lifecycleOwner, mapViewInstance) {
+        val view = mapViewInstance
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> mapViewInstance?.onStart()
-                Lifecycle.Event.ON_RESUME -> mapViewInstance?.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapViewInstance?.onPause()
-                Lifecycle.Event.ON_STOP -> mapViewInstance?.onStop()
-                Lifecycle.Event.ON_DESTROY -> mapViewInstance?.onDestroy()
+                Lifecycle.Event.ON_START -> view?.onStart()
+                Lifecycle.Event.ON_RESUME -> view?.onResume()
+                Lifecycle.Event.ON_PAUSE -> view?.onPause()
+                Lifecycle.Event.ON_STOP -> view?.onStop()
+                Lifecycle.Event.ON_DESTROY -> Unit
                 else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            view?.onPause()
+            view?.onStop()
+            view?.onDestroy()
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -228,10 +282,8 @@ fun DashboardScreen(
                     onCreate(null)
                     getMapAsync { map ->
                         mapLibreMap = map
+                        map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(state.lat,state.lng),if (state.fixed) 16.0 else 4.5))
                         map.uiSettings.isCompassEnabled = true
-                        map.setStyle(Style.Builder().fromUri(if (state.isNightMode) nightStyleUrl else dayStyleUrl)) { style ->
-                            applyPersianLanguageToStyle(style)
-                        }
                         map.addOnCameraMoveStartedListener { reason ->
                             if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                                 isTrackingUserLocation = false
@@ -260,8 +312,8 @@ fun DashboardScreen(
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 80.dp)
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 220.dp).zIndex(2f)
         )
 
         // نوار بالای صفحه: نام خیابان، دکمه تغییر زبان صوتی، دکمه تغییر تم و جستجو
@@ -283,11 +335,16 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = state.streetName,
+                        text = if (state.fixed) state.streetName else "منتظر GPS",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f)
                     )
+                    TextButton(onClick = { viewModel.switchMode(true) }) { Text("آفلاین") }
+                    TextButton(enabled = !busy, onClick = {
+                        if (isTrackingUserLocation && state.fixed) download = Point(state.lat,state.lng)
+                        else mapLibreMap?.cameraPosition?.target?.let { download = Point(it.latitude,it.longitude) }
+                    }) { Text(if (busy) "دانلود…" else "ذخیره محدوده") }
                     IconButton(onClick = { currentScreen = "settings" }) {
                         Icon(
                             imageVector = Icons.Default.Settings,
@@ -300,6 +357,12 @@ fun DashboardScreen(
 
             Spacer(Modifier.height(8.dp))
 
+            if (notice.isNotEmpty()) Surface { Text(notice) }
+            if (!state.fixed) Surface(shape = RoundedCornerShape(12.dp)) {
+                TextButton(onClick = { isTrackingUserLocation = true; locate() }) {
+                    Text("برای موقعیت من، GPS و دسترسی مکان را بررسی کنید")
+                }
+            }
             // نوار جستجوی مقصد (Photon)
             var searchQuery by remember { mutableStateOf("") }
             var isSearching by remember { mutableStateOf(false) }
@@ -404,7 +467,7 @@ fun DashboardScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Button(
-                                onClick = { viewModel.startTrip() },
+                                onClick = { isTrackingUserLocation = true; viewModel.startTrip() },
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                             ) {
@@ -476,7 +539,8 @@ fun DashboardScreen(
         FloatingActionButton(
             onClick = {
                 isTrackingUserLocation = true
-                mapLibreMap?.animateCamera(
+                if (!state.fixed) locate()
+                else mapLibreMap?.animateCamera(
                     CameraUpdateFactory.newCameraPosition(
                         CameraPosition.Builder()
                             .target(LatLng(state.lat, state.lng))
@@ -554,7 +618,7 @@ fun DashboardScreen(
                 }
             }
 
-            FloatingActionButton(
+            if (viewModel.reportsEnabled && state.fixed) FloatingActionButton(
                 onClick = { showReportSheet = true },
                 containerColor = MaterialTheme.colorScheme.primary,
                 shape = CircleShape
