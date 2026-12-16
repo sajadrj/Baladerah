@@ -4,6 +4,9 @@ import ir.sajadrj.jadehyar.offline.OfflineMap
 import ir.sajadrj.jadehyar.offline.Point
 import androidx.activity.compose.BackHandler
 import android.Manifest
+import kotlinx.coroutines.delay
+import org.maplibre.android.maps.MapLibreMapOptions
+import ir.sajadrj.jadehyar.BuildConfig
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -19,13 +22,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AddAlert
-import androidx.compose.material.icons.filled.AddAlert
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -58,15 +60,33 @@ import org.maplibre.android.maps.Style
 import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.FillLayer
+import org.maplibre.android.style.layers.BackgroundLayer
+import androidx.core.view.WindowCompat
 
 @Composable
 fun DashboardScreen(
     viewModel: DashboardViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsState()
+    ir.sajadrj.jadehyar.ui.theme.JadehYarTheme(state.isNightMode) { DashboardContent(viewModel,state) }
+}
+
+@Composable
+private fun DashboardContent(viewModel: DashboardViewModel, state: DashboardUiState) {
     val local by viewModel.offline.collectAsState()
     val owner = LocalLifecycleOwner.current
     val ctx = LocalContext.current
+    val host = androidx.compose.ui.platform.LocalView.current
+    SideEffect {
+        val window = (host.context as? android.app.Activity)?.window
+        if (window != null) {
+            val bars = WindowCompat.getInsetsController(window,host)
+            bars.isAppearanceLightStatusBars = !state.isNightMode
+            bars.isAppearanceLightNavigationBars = !state.isNightMode
+        }
+    }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (it.values.any { granted -> granted }) viewModel.startLocationTracking()
     }
@@ -111,8 +131,7 @@ fun DashboardScreen(
         SettingsScreen(viewModel = viewModel, onBack = { currentScreen = "dashboard" })
         return
     }
-    val busy by viewModel.busy.collectAsState()
-    val notice by viewModel.notice.collectAsState()
+
     var download by remember { mutableStateOf<Point?>(null) }
     download?.let { center ->
         AlertDialog(onDismissRequest = { download = null },
@@ -130,8 +149,8 @@ fun DashboardScreen(
             })
     }
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
-    var lastAppliedNightMode by remember { mutableStateOf<Boolean?>(null) }
-    var showReportSheet by remember { mutableStateOf(false) }
+
+    val traveling by rememberUpdatedState(state.isNavigating)
     var isTrackingUserLocation by remember { mutableStateOf(true) }
 
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -148,32 +167,56 @@ fun DashboardScreen(
     val dayStyleUrl = "https://tiles.openfreemap.org/styles/liberty"
     val nightStyleUrl = "https://tiles.openfreemap.org/styles/dark"
 
-    // تغییر تم شب و روز نقشه همراه با تنظیم زبان فارسی
+    var backup by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
+    var failed by remember { mutableStateOf(false) }
+    var loaded by remember { mutableStateOf(false) }
     var styleReady by remember { mutableStateOf(false) }
-    LaunchedEffect(state.isNightMode, mapLibreMap) {
+    var generation by remember { mutableIntStateOf(0) }
+    val night = state.isNightMode
+    fun retryMap(raster: Boolean) {
+        backup = raster
+        attempt++
+    }
+    fun onLoadError() {
+        if (backup) failed = true else retryMap(true)
+    }
+    LaunchedEffect(mapLibreMap, state.isNightMode, attempt) {
         val map = mapLibreMap ?: return@LaunchedEffect
-        if (lastAppliedNightMode != state.isNightMode) {
-            lastAppliedNightMode = state.isNightMode
-            val styleUrl = if (state.isNightMode) nightStyleUrl else dayStyleUrl
-            styleReady = false
-            map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
-                applyPersianLanguageToStyle(style)
+        val current = ++generation
+        styleReady = false
+        loaded = false
+        failed = false
+        mapLog("loading " + if (backup) "raster" else "vector")
+        val style = if (backup) Style.Builder().fromJson(rasterStyle(state.isNightMode))
+            else Style.Builder().fromUri(if (state.isNightMode) nightStyleUrl else dayStyleUrl)
+        map.setStyle(style) {
+            if (current == generation) {
+                if (!backup) styleMap(it, night)
                 styleReady = true
+                mapLog("style ready")
             }
         }
+        delay(if (backup) 18000L else 12000L)
+        if (!loaded && !failed) onLoadError()
     }
 
+    val density = ctx.resources.displayMetrics.density
+    var cardHeight by remember { mutableIntStateOf(0) }
+    val imeHeight = WindowInsets.ime.getBottom(LocalDensity.current)
+
     // حرکت نرم دوربین با مختصات و زاویه خودرو (فقط زمانی که حالت قفل روی لوکیشن فعال باشد)
-    LaunchedEffect(state.fixed, state.lat, state.lng, state.bearing, state.isNavigating, isTrackingUserLocation, mapLibreMap) {
+    LaunchedEffect(state.fixed, state.lat, state.lng, state.bearing, state.isNavigating, state.destinationName == null, isTrackingUserLocation, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
-        if (isTrackingUserLocation && state.fixed && (state.isNavigating || state.routePoints.isEmpty())) {
+        if (isTrackingUserLocation && state.fixed && (state.isNavigating || state.destinationName == null)) {
             map.animateCamera(
                 CameraUpdateFactory.newCameraPosition(
                     CameraPosition.Builder()
+                        .padding(0.0,if (state.isNavigating) 110.0 * density else 0.0,0.0,0.0)
                         .target(LatLng(state.lat, state.lng))
-                        .zoom(16.5)
-                        .bearing(state.bearing.toDouble())
-                        .tilt(45.0)
+                        .zoom(if (state.isNavigating) 17.0 else 15.7)
+                        .bearing(if (state.isNavigating) state.bearing.toDouble() else 0.0)
+                        .tilt(if (state.isNavigating) 40.0 else 0.0)
                         .build()
                 ),
                 800
@@ -182,95 +225,126 @@ fun DashboardScreen(
     }
 
     // زوم و تنظیم فریم دوربین هنگام محاسبه مسیر جدید
-    LaunchedEffect(state.routePoints, mapLibreMap) {
+    LaunchedEffect(state.choices, state.isNavigating, cardHeight, imeHeight, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
-        if (state.routePoints.isNotEmpty()) {
+        if (!state.isNavigating && state.routePoints.isNotEmpty() && cardHeight > 0 && imeHeight == 0) {
+            delay(180)
             try {
                 val boundsBuilder = LatLngBounds.Builder()
                 boundsBuilder.include(LatLng(state.lat, state.lng))
-                state.routePoints.forEach { boundsBuilder.include(LatLng(it.first, it.second)) }
+                if (state.destinationLat != null && state.destinationLng != null)
+                    boundsBuilder.include(LatLng(state.destinationLat,state.destinationLng))
+                state.choices.forEach { choice -> choice.points.forEach { boundsBuilder.include(LatLng(it.first,it.second)) } }
                 map.animateCamera(
-                    CameraUpdateFactory.newLatLngBounds(boundsBuilder.build(), 120),
+                    CameraUpdateFactory.newLatLngBounds(boundsBuilder.build(), (38*density).toInt(), (158*density).toInt(), (38*density).toInt(), cardHeight + (92*density).toInt()),
                     1200
                 )
             } catch (_: Exception) {}
         }
     }
 
-    val context = LocalContext.current
-
-    // رسم مارکرهای موقعیت واقعی کاربر، گزارشات، مقصد و پولی‌لاین مسیر
-    LaunchedEffect(styleReady, state.fixed, state.activeReports, state.routePoints, state.destinationLat, state.destinationLng, state.lat, state.lng, state.isNavigating, mapLibreMap) {
+    val icons = remember { IconFactory.getInstance(ctx) }
+    val dot = remember { icons.fromBitmap(getBitmapFromVector(ctx,R.drawable.position_dot)) }
+    val pin = remember { icons.fromBitmap(getBitmapFromVector(ctx,R.drawable.destination_pin)) }
+    val arrow = remember { icons.fromBitmap(getBitmapFromVector(ctx,R.drawable.ic_car)) }
+    val alert = remember { icons.fromBitmap(getBitmapFromVector(ctx,R.drawable.report_pin)) }
+    val trafficIcons = remember {
+        ReportType.entries.filter { it.delayMinutes > 0 }.associateWith { type ->
+            val px = (36*density).toInt()
+            val image = Bitmap.createBitmap(px,px,Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(image)
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            paint.color = android.graphics.Color.WHITE
+            canvas.drawCircle(px/2f,px/2f,px/2f,paint)
+            paint.color = type.trafficColor
+            canvas.drawCircle(px/2f,px/2f,px*.44f,paint)
+            paint.color = android.graphics.Color.WHITE
+            paint.textSize = px*.38f
+            paint.isFakeBoldText = true
+            paint.textAlign = android.graphics.Paint.Align.CENTER
+            canvas.drawText("+${type.delayMinutes}",px/2f,px*.63f,paint)
+            icons.fromBitmap(image)
+        }
+    }
+    var marker by remember { mutableStateOf<org.maplibre.android.annotations.Marker?>(null) }
+    LaunchedEffect(styleReady, state.activeReports, state.choices, state.selectedRoute, state.showTraffic, state.isNavigating, state.routePoints, state.destinationLat, state.destinationLng, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
         map.clear()
-
-        // ۱. مارکر موقعیت من روی خود نقشه (شکل ماشین هنگام سفر)
-        val markerOptions = MarkerOptions()
-            .position(LatLng(state.lat, state.lng))
-            .title("موقعیت من")
-
-        if (state.isNavigating) {
-            try {
-                val bitmap = getBitmapFromVector(context, R.drawable.ic_car)
-                val icon = IconFactory.getInstance(context).fromBitmap(bitmap)
-                markerOptions.icon(icon)
-            } catch (_: Exception) {}
-        }
-        if (state.fixed) map.addMarker(markerOptions)
-
-        // ۲. مارکرهای گزارشات جاده‌ای
+        marker = null
         state.activeReports.forEach { report ->
             val type = ReportType.fromCode(report.reportType)
-            map.addMarker(
-                MarkerOptions()
-                    .position(LatLng(report.lat, report.lng))
-                    .title(type.titleFa)
-            )
+            if (type.delayMinutes == 0 || state.showTraffic)
+                map.addMarker(MarkerOptions().icon(trafficIcons[type] ?: alert).position(LatLng(report.lat,report.lng)).title(type.titleFa))
         }
-
-        // ۳. مارکر مقصد
         if (state.destinationLat != null && state.destinationLng != null) {
-            map.addMarker(
-                MarkerOptions()
-                    .position(LatLng(state.destinationLat!!, state.destinationLng!!))
-                    .title(state.destinationName ?: "مقصد")
-            )
+            map.addMarker(MarkerOptions().icon(pin).position(LatLng(state.destinationLat,state.destinationLng))
+                .title(state.destinationName ?: "مقصد"))
         }
-
-        // ۴. خط مسیر
         if (state.routePoints.size >= 2) {
-            val latLngList = state.routePoints.map { LatLng(it.first, it.second) }
-            map.addPolyline(
-                PolylineOptions()
-                    .addAll(latLngList)
-                    .color(android.graphics.Color.parseColor("#1976D2"))
-                    .width(7f)
-            )
+            if (!state.isNavigating) state.choices.forEachIndexed { index,choice ->
+                if (index != state.selectedRoute) {
+                    val line = choice.points.map { LatLng(it.first,it.second) }
+                    map.addPolyline(PolylineOptions().addAll(line).color(0xFF627194.toInt()).width(8f))
+                    map.addPolyline(PolylineOptions().addAll(line).color(0xFFB4C2E5.toInt()).width(5f))
+                }
+            }
+            val points = state.routePoints.map { LatLng(it.first,it.second) }
+            map.addPolyline(PolylineOptions().addAll(points).color(0xff163d9a.toInt()).width(10f))
+            map.addPolyline(PolylineOptions().addAll(points).color(0xff2489ff.toInt()).width(6f))
+            val selected = state.choices.getOrNull(state.selectedRoute)
+            if (state.showTraffic && selected != null) {
+                for (delay in selected.delays) {
+                    if (delay.report !in state.activeReports) continue
+                    val highlight = selected.line.section(delay.along,60.0).map { LatLng(it.lat,it.lon) }
+                    val color = ReportType.fromCode(delay.report.reportType).trafficColor
+                    if (highlight.size > 1) map.addPolyline(PolylineOptions().addAll(highlight).color(color).width(7f))
+                }
+            }
+        }
+    }
+    LaunchedEffect(styleReady, state.fixed, state.lat, state.lng, state.isNavigating, marker, mapLibreMap) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (!styleReady) return@LaunchedEffect
+        val old = marker
+        if (!state.fixed) {
+            old?.let { map.removeMarker(it) }
+            marker = null
+        } else {
+            val position = LatLng(state.lat,state.lng)
+            val symbol = if (state.isNavigating) arrow else dot
+            if (old == null) marker = map.addMarker(MarkerOptions().position(position).icon(symbol))
+            else {
+                old.position = position
+                if (old.icon != symbol) old.icon = symbol
+            }
         }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     var mapViewInstance by remember { mutableStateOf<MapView?>(null) }
 
-    DisposableEffect(lifecycleOwner, mapViewInstance) {
-        val view = mapViewInstance
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> view?.onStart()
-                Lifecycle.Event.ON_RESUME -> view?.onResume()
-                Lifecycle.Event.ON_PAUSE -> view?.onPause()
-                Lifecycle.Event.ON_STOP -> view?.onStop()
-                Lifecycle.Event.ON_DESTROY -> Unit
-                else -> {}
+    // Capture the same view as the effect key. Reading mutable state inside
+    // onDispose can otherwise destroy the newly attached renderer.
+    mapViewInstance?.let { view ->
+        DisposableEffect(lifecycleOwner, view) {
+            val lifecycle = lifecycleOwner.lifecycle
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_START -> view.onStart()
+                    Lifecycle.Event.ON_RESUME -> view.onResume()
+                    Lifecycle.Event.ON_PAUSE -> view.onPause()
+                    Lifecycle.Event.ON_STOP -> view.onStop()
+                    else -> Unit
+                }
             }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            view?.onPause()
-            view?.onStop()
-            view?.onDestroy()
+            lifecycle.addObserver(observer)
+            onDispose {
+                lifecycle.removeObserver(observer)
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.onPause()
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) view.onStop()
+                view.onDestroy()
+            }
         }
     }
 
@@ -278,12 +352,27 @@ fun DashboardScreen(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                MapView(ctx).apply {
+                val options = MapLibreMapOptions.createFromAttributes(ctx)
+                    .textureMode(true).foregroundLoadColor(android.graphics.Color.TRANSPARENT)
+                    .setPrefetchZoomDelta(0)
+                MapView(ctx,options).apply {
+                    addOnDidFinishLoadingMapListener {
+                        mapLog("map loaded")
+                        loaded = true
+                        failed = false
+                    }
+                    addOnDidFailLoadingMapListener {
+                        mapLog("loading failed")
+                        post { if (!loaded) onLoadError() }
+                    }
                     onCreate(null)
                     getMapAsync { map ->
+                        mapLog("map ready")
                         mapLibreMap = map
                         map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(state.lat,state.lng),if (state.fixed) 16.0 else 4.5))
-                        map.uiSettings.isCompassEnabled = true
+                        map.uiSettings.isCompassEnabled = false
+                        map.uiSettings.isAttributionEnabled = false
+                        map.uiSettings.isLogoEnabled = false
                         map.addOnCameraMoveStartedListener { reason ->
                             if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                                 isTrackingUserLocation = false
@@ -293,14 +382,14 @@ fun DashboardScreen(
                         map.addOnMapClickListener { point ->
                             keyboardController?.hide()
                             focusManager.clearFocus()
-                            viewModel.selectDestinationOnMap(point.latitude, point.longitude)
+                            if (!traveling) viewModel.selectDestinationOnMap(point.latitude, point.longitude)
                             true
                         }
                         // لمس طولانی نقشه برای پیش‌نمایش مقصد
                         map.addOnMapLongClickListener { point ->
                             keyboardController?.hide()
                             focusManager.clearFocus()
-                            viewModel.selectDestinationOnMap(point.latitude, point.longitude)
+                            if (!traveling) viewModel.selectDestinationOnMap(point.latitude, point.longitude)
                             true
                         }
                     }
@@ -309,365 +398,63 @@ fun DashboardScreen(
             }
         )
 
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 220.dp).zIndex(2f)
-        )
-
-        // نوار بالای صفحه: نام خیابان، دکمه تغییر زبان صوتی، دکمه تغییر تم و جستجو
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(16.dp)
-                .fillMaxWidth()
-        ) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                tonalElevation = 6.dp
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = if (state.fixed) state.streetName else "منتظر GPS",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { viewModel.switchMode(true) }) { Text("آفلاین") }
-                    TextButton(enabled = !busy, onClick = {
-                        if (isTrackingUserLocation && state.fixed) download = Point(state.lat,state.lng)
-                        else mapLibreMap?.cameraPosition?.target?.let { download = Point(it.latitude,it.longitude) }
-                    }) { Text(if (busy) "دانلود…" else "ذخیره محدوده") }
-                    IconButton(onClick = { currentScreen = "settings" }) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "تنظیمات",
-                            tint = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            if (notice.isNotEmpty()) Surface { Text(notice) }
-            if (!state.fixed) Surface(shape = RoundedCornerShape(12.dp)) {
-                TextButton(onClick = { isTrackingUserLocation = true; locate() }) {
-                    Text("برای موقعیت من، GPS و دسترسی مکان را بررسی کنید")
-                }
-            }
-            // نوار جستجوی مقصد (Photon)
-            var searchQuery by remember { mutableStateOf("") }
-            var isSearching by remember { mutableStateOf(false) }
-
-            LaunchedEffect(state.destinationName) {
-                if (state.destinationName != null) {
-                    searchQuery = state.destinationName!!
-                } else if (state.routePoints.isEmpty()) {
-                    searchQuery = ""
-                }
-            }
-
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = {
-                    searchQuery = it
-                    viewModel.searchDestination(it)
-                    isSearching = true
-                },
-                placeholder = { Text("جستجوی مقصد (مثلا میدان شهرداری)...") },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.95f), RoundedCornerShape(12.dp)),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface
-                )
-            )
-
-            if (isSearching && state.searchResults.isNotEmpty()) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 8.dp
-                ) {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 240.dp)
-                            .padding(8.dp)
-                    ) {
-                        items(state.searchResults) { feature ->
-                            val name = feature.properties.name ?: "مکان ناشناس"
-                            val city = feature.properties.city ?: feature.properties.state ?: ""
-                            TextButton(
-                                onClick = {
-                                    val coords = feature.geometry.coordinates
-                                    if (coords.size >= 2) {
-                                        val lng = coords[0]
-                                        val lat = coords[1]
-                                        keyboardController?.hide()
-                                        focusManager.clearFocus()
-                                        isSearching = false
-                                        searchQuery = name
-                                        viewModel.previewDestination(lat, lng, name)
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "$name${if (city.isNotBlank()) " ($city)" else ""}",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // اطلاعات پیش‌نمایش مسیر (قبل از شروع سفر)
-            if (state.routeDistanceKm != null && !state.isNavigating) {
-                Spacer(Modifier.height(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 8.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "مقصد: ${state.destinationName ?: "مکان انتخابی"}",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "مسافت: ${state.routeDistanceKm} کیلومتر | زمان تخمینی: ${state.routeDurationMin} دقیقه",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = { isTrackingUserLocation = true; viewModel.startTrip() },
-                                modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                            ) {
-                                Text("شروع سفر", fontWeight = FontWeight.Bold)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    viewModel.cancelNavigation()
-                                    searchQuery = ""
-                                    isSearching = false
-                                    keyboardController?.hide()
-                                    focusManager.clearFocus()
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("لغو")
-                            }
-                        }
-                    }
-                }
-            }
-
-            // اطلاعات مسیر فعال و هدایت صوتی (هنگام سفر)
-            if (state.routeDistanceKm != null && state.isNavigating) {
-                Spacer(Modifier.height(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    tonalElevation = 6.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "مسافت: ${state.routeDistanceKm} کیلومتر | زمان: ${state.routeDurationMin} دقیقه",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = state.nextManeuverText ?: "در حال هدایت...",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f)
-                            )
-                        }
-                        Button(
-                            onClick = {
-                                viewModel.cancelNavigation()
-                                searchQuery = ""
-                                isSearching = false
-                                keyboardController?.hide()
-                                focusManager.clearFocus()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                        ) {
-                            Text("پایان")
-                        }
+        if (!loaded) {
+            Surface(Modifier.align(Alignment.Center),shape = RoundedCornerShape(18.dp),shadowElevation = 4.dp) {
+                Row(Modifier.padding(12.dp),verticalAlignment = Alignment.CenterVertically) {
+                    if (failed) {
+                        Text("نقشه بارگیری نشد")
+                        TextButton({ retryMap(false) }) { Text("تلاش دوباره") }
+                    } else {
+                        CircularProgressIndicator(Modifier.size(20.dp),strokeWidth = 2.dp)
+                        Text(if (backup) "  دریافت نقشهٔ جایگزین…" else "  دریافت نقشه…")
                     }
                 }
             }
         }
-
-        // دکمه شناور "موقعیت من" (My Location)
-        FloatingActionButton(
-            onClick = {
-                isTrackingUserLocation = true
-                if (!state.fixed) locate()
-                else mapLibreMap?.animateCamera(
-                    CameraUpdateFactory.newCameraPosition(
-                        CameraPosition.Builder()
-                            .target(LatLng(state.lat, state.lng))
-                            .zoom(16.5)
-                            .bearing(state.bearing.toDouble())
-                            .tilt(45.0)
-                            .build()
-                    ),
-                    1000
-                )
-            },
-            containerColor = if (isTrackingUserLocation) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-            contentColor = if (isTrackingUserLocation) Color.White else MaterialTheme.colorScheme.primary,
-            shape = CircleShape,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
-                .padding(bottom = 112.dp, end = 20.dp)
-        ) {
-            Icon(
-                imageVector = if (isTrackingUserLocation) Icons.Default.MyLocation else Icons.Default.GpsFixed,
-                contentDescription = "موقعیت من"
-            )
-        }
-
-        // داشبورد پایین: سرعت‌سنج GPS و تابلو محدودیت سرعت
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(20.dp)
-                .fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
-        ) {
-            // سرعت‌سنج دیجیتال
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = if (state.isOverSpeeding) Color(0xFFD32F2F) else MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
-                tonalElevation = 8.dp
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        text = "${state.currentSpeedKmh}",
-                        fontSize = 42.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = if (state.isOverSpeeding) Color.White else MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "km/h",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (state.isOverSpeeding) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            // تابلو استاندارد محدودیت سرعت خیابان
-            Surface(
-                modifier = Modifier.size(82.dp),
-                shape = CircleShape,
-                color = Color.White,
-                border = BorderStroke(8.dp, Color(0xFFD32F2F)),
-                shadowElevation = 8.dp
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Text(
-                        text = state.speedLimitKmh?.toString() ?: "--",
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.Black,
-                        color = Color.Black
-                    )
-                }
-            }
-
-            if (viewModel.reportsEnabled && state.fixed) FloatingActionButton(
-                onClick = { showReportSheet = true },
-                containerColor = MaterialTheme.colorScheme.primary,
-                shape = CircleShape
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AddAlert,
-                    contentDescription = "ثبت گزارش جاده‌ای",
-                    tint = Color.White
-                )
-            }
-        }
-
-        if (showReportSheet) {
-            @OptIn(ExperimentalMaterial3Api::class)
-            ModalBottomSheet(onDismissRequest = { showReportSheet = false }) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "ثبت گزارش لحظه‌ای در این نقطه",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    ReportType.entries.forEach { type ->
-                        FilledTonalButton(
-                            onClick = {
-                                viewModel.sendRoadReport(type)
-                                showReportSheet = false
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(52.dp)
-                        ) {
-                            Text(text = type.titleFa, style = MaterialTheme.typography.titleMedium)
-                        }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                }
-            }
-        }
+        MapControls(viewModel,state,isTrackingUserLocation,backup,{ retryMap(!backup) },{ cardHeight = it },locate = {
+            isTrackingUserLocation = true
+            if (!state.fixed) locate()
+            else mapLibreMap?.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(state.lat,state.lng),16.0))
+        },settings = { currentScreen = "settings" },download = {
+            if (isTrackingUserLocation && state.fixed) download = Point(state.lat,state.lng)
+            else mapLibreMap?.cameraPosition?.target?.let { download = Point(it.latitude,it.longitude) }
+        },start = { isTrackingUserLocation = true; viewModel.startTrip() })
+        SnackbarHost(snackbarHostState,Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 174.dp))
     }
 }
 
-private fun applyPersianLanguageToStyle(style: Style) {
+private fun styleMap(style: Style, night: Boolean) {
+    val areas = if (night) mapOf(
+        "water" to "#0A324E", "landcover_wood" to "#153D3B", "landuse_park" to "#194B48",
+        "landuse_residential" to "#17293F", "building" to "#233951", "aeroway-area" to "#233951"
+    ) else mapOf(
+        "water" to "#8CCEF8", "landcover_wood" to "#A8DEBB", "park" to "#BAE7C5",
+        "landcover_grass" to "#CBEACD", "building" to "#DFE4EC", "landuse_residential" to "#EBEFF4"
+    )
+    val roads = if (night) mapOf(
+        "highway_path" to "#364861", "highway_minor" to "#4B637E",
+        "highway_major_casing" to "#30455F", "highway_major_inner" to "#8099B4",
+        "highway_motorway_casing" to "#755038", "highway_motorway_inner" to "#E4AE68",
+        "waterway" to "#19547B"
+    ) else mapOf(
+        "road_minor_casing" to "#D8DFE7", "road_service_track_casing" to "#DCE2E9",
+        "road_secondary_tertiary" to "#FFF1BD", "road_trunk_primary" to "#FFD486",
+        "road_motorway" to "#FFBB72"
+    )
     style.layers.forEach { layer ->
-        if (layer is SymbolLayer) {
+        val id = layer.id
+        when (layer) {
+            is BackgroundLayer -> layer.setProperties(PropertyFactory.backgroundColor(if (night) "#132439" else "#EDF1F6"))
+            is FillLayer -> areas[id]?.let { layer.setProperties(PropertyFactory.fillColor(it)) }
+            is LineLayer -> roads[id]?.let { layer.setProperties(PropertyFactory.lineColor(it)) }
+        }
+        if (layer is SymbolLayer && (id.contains("name") || id.contains("place") || id.startsWith("poi") || id.startsWith("label_"))) {
+            layer.setProperties(
+                PropertyFactory.textColor(if (night) "#F0F6FF" else "#374C64"),
+                PropertyFactory.textHaloColor(if (night) "#102138" else "#FFFFFF"),
+                PropertyFactory.textHaloWidth(if (night) 1.6f else 1.2f),
+                PropertyFactory.textOpacity(1f)
+            )
             try {
                 layer.setProperties(
                     PropertyFactory.textField(
@@ -695,3 +482,19 @@ private fun getBitmapFromVector(context: Context, @DrawableRes drawableId: Int):
     drawable?.draw(canvas)
     return bitmap
 }
+private fun mapLog(event: String) {
+    if (BuildConfig.DEBUG) android.util.Log.d("JadehMap",event)
+}
+
+internal fun rasterStyle(dark: Boolean): String = """
+{
+  "version":8,
+  "sources":{"osm":{"type":"raster","tiles":["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+     "tileSize":256,"minzoom":0,"maxzoom":19,"attribution":"© OpenStreetMap contributors"}},
+  "layers":[
+    {"id":"paper","type":"background","paint":{"background-color":"${if (dark) "#15263a" else "#e7f1f8"}"}},
+    {"id":"streets","type":"raster","source":"osm","paint":{"raster-fade-duration":180,
+      "raster-brightness-max":${if (dark) 0.62 else 1.0},"raster-saturation":-0.18}}
+  ]
+}
+""".trimIndent()

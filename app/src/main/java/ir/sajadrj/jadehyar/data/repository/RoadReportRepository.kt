@@ -3,6 +3,8 @@ package ir.sajadrj.jadehyar.data.repository
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.postgrest.from
+import io.github.jan.supabase.postgrest.query.Columns
+import ir.sajadrj.jadehyar.data.remote.NewRoadReport
 import ir.sajadrj.jadehyar.data.remote.ReportType
 import ir.sajadrj.jadehyar.data.remote.RoadReportDto
 import kotlinx.coroutines.sync.Mutex
@@ -26,14 +28,14 @@ class RoadReportRepository @Inject constructor(
 
     suspend fun fetchActiveReports(): List<RoadReportDto> {
         ensureSession()
-        return supabase.from("road_reports").select().decodeList<RoadReportDto>()
+        return supabase.from("road_reports").select(Columns.list("id","report_type","lat","lng","expires_at")).decodeList<RoadReportDto>()
     }
 
     suspend fun submitReport(type: ReportType, lat: Double, lng: Double): Result<Unit> {
         return try {
             val userId = ensureSession()
 
-            val dto = RoadReportDto(
+            val dto = NewRoadReport(
                 userId = userId,
                 reportType = type.code,
                 lat = lat,

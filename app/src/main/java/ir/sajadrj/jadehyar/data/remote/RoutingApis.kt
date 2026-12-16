@@ -46,6 +46,7 @@ interface OsrmApi {
     @GET("route/v1/driving/{coordinates}")
     suspend fun getRoute(
         @Path("coordinates") coordinates: String, // "startLng,startLat;endLng,endLat"
+        @Query("alternatives") alternatives: Int = 2,
         @Query("overview") overview: String = "full",
         @Query("geometries") geometries: String = "geojson",
         @Query("steps") steps: Boolean = true

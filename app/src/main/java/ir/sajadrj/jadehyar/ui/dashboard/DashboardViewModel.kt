@@ -13,7 +13,10 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.os.Looper
-import android.speech.tts.TextToSpeech
+import ir.sajadrj.jadehyar.navigation.*
+import ir.sajadrj.jadehyar.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 
@@ -35,7 +38,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Calendar
-import java.util.Locale
 import javax.inject.Inject
 import kotlin.math.roundToInt
 
@@ -44,10 +46,18 @@ enum class ThemeMode {
 }
 
 data class DashboardUiState(
+    val reportStatus: String = "در حال اتصال…",
+    val reportError: Boolean = false,
+    val searching: Boolean = false,
+    val choices: List<Choice> = emptyList(),
+    val selectedRoute: Int = 0,
+    val showTraffic: Boolean = true,
+    val routeBusy: Boolean = false,
+    val accuracy: Float = Float.MAX_VALUE,
     val fixed: Boolean = false,
     val currentSpeedKmh: Int = 0,
     val speedLimitKmh: Int? = null,
-    val streetName: String = "مسیر عمومی",
+    val streetName: String = "",
     val lat: Double = 32.4,
     val lng: Double = 53.7,
     val bearing: Float = 0f,
@@ -79,7 +89,8 @@ class DashboardViewModel @Inject constructor(
     private val reports: dagger.Lazy<RoadReportRepository>
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(DashboardUiState(isNightMode = checkIsNightTime()))
+    private val voice = GuideVoice(context)
+    private val _uiState = MutableStateFlow(DashboardUiState(isEnglishVoice = voice.english,isNightMode = checkIsNightTime()))
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
     val reportsEnabled = BuildConfig.SUPABASE_URL.isNotBlank() && BuildConfig.SUPABASE_ANON_KEY.isNotBlank()
@@ -155,31 +166,9 @@ class DashboardViewModel @Inject constructor(
     }
     private var lastRoadQueryTime = 0L
     private var lastVoiceAlertTime = 0L
-    private var tts: TextToSpeech? = null
     private val alertedReportIds = mutableSetOf<String>()
 
     init {
-        tts = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val faLocales = listOf(
-                    Locale("fa", "IR"),
-                    Locale("fa"),
-                    Locale("per"),
-                    Locale("fas")
-                )
-                var setSuccess = false
-                for (loc in faLocales) {
-                    val res = tts?.setLanguage(loc)
-                    if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
-                        setSuccess = true
-                        break
-                    }
-                }
-                if (!setSuccess) {
-                    tts?.language = Locale.US
-                }
-            }
-        }
         if (offline.value) openMap()
     }
 
@@ -209,7 +198,7 @@ class DashboardViewModel @Inject constructor(
 
         _uiState.update {
             it.copy(
-                fixed = true,
+                fixed = true, accuracy = if (location.hasAccuracy()) location.accuracy else Float.MAX_VALUE,
                 currentSpeedKmh = speedKmh,
                 lat = location.latitude,
                 lng = location.longitude,
@@ -225,7 +214,8 @@ class DashboardViewModel @Inject constructor(
         }
 
         if (_uiState.value.isNavigating) {
-            advanceRoute(Point(location.latitude,location.longitude))
+            advanceRoute(Point(location.latitude,location.longitude), if (location.hasAccuracy()) location.accuracy else Float.MAX_VALUE)
+            if (!_uiState.value.isNavigating || _uiState.value.routeBusy) return
             _uiState.value.activeReports.forEach { report ->
                 val reportId = report.id ?: return@forEach
                 if (!alertedReportIds.contains(reportId)) {
@@ -235,7 +225,13 @@ class DashboardViewModel @Inject constructor(
                         alertedReportIds.add(reportId)
                         val type = ReportType.fromCode(report.reportType)
                         val alertText = if (_uiState.value.isEnglishVoice) "Warning! Hazard ahead" else type.voiceAlertFa
-                        tts?.speak(alertText, TextToSpeech.QUEUE_ADD, null, "REPORT_$reportId")
+                        voice.say(when(type) {
+                            ReportType.POLICE -> R.raw.fa_police
+                            ReportType.CAMERA -> R.raw.fa_camera
+                            ReportType.HAZARD -> R.raw.fa_hazard
+                            ReportType.ACCIDENT -> R.raw.fa_accident
+                            else -> R.raw.fa_traffic
+                        },alertText)
                     }
                 }
             }
@@ -243,6 +239,10 @@ class DashboardViewModel @Inject constructor(
 
         val now = System.currentTimeMillis()
         if (now - lastRoadQueryTime > 60000L) {
+            _uiState.update { it.copy(activeReports = it.activeReports.filter { report ->
+                runCatching { java.time.Instant.parse(report.expiresAt).toEpochMilli() > now }.getOrDefault(false)
+            }) }
+            refreshReports()
             lastRoadQueryTime = now
             fetchRoadSpeedLimit(location.latitude, location.longitude)
         }
@@ -259,7 +259,7 @@ class DashboardViewModel @Inject constructor(
                 val response = overpassApi.getRoadInfo(query)
                 val tags = response.elements.firstOrNull()?.tags ?: return@launch
 
-                val roadName = tags["name:fa"] ?: tags["name"] ?: "مسیر عمومی"
+                val roadName = tags["name:fa"] ?: tags["name"] ?: ""
                 val rawMaxSpeed = tags["maxspeed"]?.filter { it.isDigit() }?.toIntOrNull()
 
                 _uiState.update {
@@ -282,7 +282,7 @@ class DashboardViewModel @Inject constructor(
             } else {
                 "هشدار! سرعت غیرمجاز. حداکثر سرعت $limit کیلومتر"
             }
-            tts?.speak(warningText, TextToSpeech.QUEUE_FLUSH, null, "SPEED_ALERT")
+            voice.say(R.raw.fa_speed,warningText)
         }
     }
 
@@ -305,38 +305,41 @@ class DashboardViewModel @Inject constructor(
         }
     }
 
-    fun toggleVoiceLanguage() {
-        val newEnglish = !_uiState.value.isEnglishVoice
-        _uiState.update { it.copy(isEnglishVoice = newEnglish) }
-        val ttsEngine = tts ?: return
-        if (newEnglish) {
-            ttsEngine.language = Locale.US
-            ttsEngine.speak("Voice language changed to English", TextToSpeech.QUEUE_FLUSH, null, "LANG_CHANGE")
-        } else {
-            val res = ttsEngine.setLanguage(Locale("fa", "IR"))
-            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                val resFa = ttsEngine.setLanguage(Locale("fa"))
-                if (resFa == TextToSpeech.LANG_MISSING_DATA || resFa == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    _uiState.update { it.copy(statusToast = "زبان فارسی در موتور صوتی دستگاه نصب نیست. لطفاً تنظیمات TTS را بررسی کنید.") }
-                    ttsEngine.language = Locale.US
-                    ttsEngine.speak("Persian voice data is missing on device", TextToSpeech.QUEUE_FLUSH, null, "LANG_CHANGE")
-                    return
-                }
-            }
-            ttsEngine.speak("زبان صوتی به فارسی تغییر کرد", TextToSpeech.QUEUE_FLUSH, null, "LANG_CHANGE")
-        }
+    fun selectVoice(english: Boolean) {
+        _uiState.update { it.copy(isEnglishVoice = english) }
+        voice.select(english)
     }
+
+    fun offlinePrompt(clip: Int, en: String) = voice.say(clip,en)
 
     private var reportJob: Job? = null
     fun refreshReports() {
         if (!reportsEnabled || offline.value || reportJob?.isActive == true) return
         reportJob = viewModelScope.launch {
+            _uiState.update { it.copy(reportStatus = "در حال اتصال…", reportError = false) }
             try {
                 val items = reports.get().fetchActiveReports()
-                _uiState.update { it.copy(activeReports = items) }
+                if (BuildConfig.DEBUG) android.util.Log.d("JadehReports","read succeeded")
+                val before = _uiState.value
+                _uiState.update { it.copy(activeReports = items, reportStatus = "متصل", reportError = false) }
+                if (!before.isNavigating && before.choices.isNotEmpty() && before.activeReports != items) {
+                    val updated = withContext(Dispatchers.Default) { rankedRoutes(before.choices.map { it.route },items) }
+                    val current = _uiState.value
+                    if (current.choices === before.choices && !current.isNavigating && updated.isNotEmpty()) {
+                        val index = if (current.selectedRoute == 0) 0 else
+                            updated.indexOfFirst { it.route === current.choices[current.selectedRoute].route }.coerceAtLeast(0)
+                        activate(updated,index,false)
+                    }
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiState.update { it.copy(statusToast = "سرویس گزارش‌های جاده‌ای در دسترس نیست") }
+                if (BuildConfig.DEBUG) android.util.Log.d("JadehReports","read failed: ${e.javaClass.simpleName}")
+                val reason = when {
+                    e.message?.contains("42501") == true -> "دسترسی به جدول رد شد"
+                    e is kotlinx.serialization.SerializationException -> "ساختار گزارش ناسازگار است"
+                    else -> "اتصال برقرار نشد"
+                }
+                _uiState.update { it.copy(reportStatus = reason, reportError = true) }
             }
         }
     }
@@ -368,6 +371,7 @@ class DashboardViewModel @Inject constructor(
 
     fun searchDestination(query: String) {
         searchJob?.cancel()
+        _uiState.update { it.copy(searching = query.trim().length >= 2, searchResults = emptyList()) }
         if (query.trim().length < 2) {
             _uiState.update { it.copy(searchResults = emptyList()) }
             return
@@ -380,49 +384,87 @@ class DashboardViewModel @Inject constructor(
                     lat = _uiState.value.lat,
                     lon = _uiState.value.lng
                 )
-                _uiState.update { it.copy(searchResults = res.features) }
-            } catch (_: Exception) {
-                _uiState.update { it.copy(searchResults = emptyList()) }
+                _uiState.update { it.copy(searching = false,searchResults = res.features) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _uiState.update { it.copy(searching = false, searchResults = emptyList(), statusToast = "جست‌وجو انجام نشد") }
             }
-        }
-    }
-
-    private var steps = emptyList<OsrmStep>()
-    private var turnIndex = 1
-    private var announced = -1
-    private var secondsPerMeter = 0.0
-
-    private fun advanceRoute(position: Point) {
-        while (turnIndex < steps.size) {
-            val step = steps[turnIndex]
-            val location = step.maneuver.location
-            if (location.size < 2) return
-            val distance = position.distance(Point(location[1],location[0]))
-            if (distance < 22) {
-                turnIndex++
-                if (turnIndex == steps.size) {
-                    cancelNavigation()
-                    _uiState.update { it.copy(statusToast = "به نزدیکی مقصد رسیدید") }
-                }
-                continue
-            }
-            val en = _uiState.value.isEnglishVoice
-            val text = if (step.maneuver.type == "arrive") {
-                if (en) "Destination in ${distance.toInt()} meters" else "تا مقصد ${distance.toInt()} متر"
-            } else formatInstruction(step.copy(distance = distance),en)
-            val remaining = distance + steps.subList(turnIndex,steps.size).sumOf { it.distance }
-            _uiState.update { it.copy(nextManeuverText = text,
-                routeDistanceKm = (remaining/100).roundToInt()/10.0,
-                routeDurationMin = (remaining*secondsPerMeter/60).roundToInt().coerceAtLeast(1)) }
-            if (distance < 120 && announced != turnIndex) {
-                announced = turnIndex
-                tts?.speak(text,TextToSpeech.QUEUE_ADD,null,"turn_$turnIndex")
-            }
-            break
         }
     }
 
     private var routing: Job? = null
+    private var tracker: RouteTracker? = null
+    private var turnIndex = 1
+    private var announced = -1
+    private var lastSpeech = 0L
+
+    private fun advanceRoute(position: Point, accuracy: Float) {
+        val current = _uiState.value
+        val choice = current.choices.getOrNull(current.selectedRoute) ?: return
+        val track = tracker ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (current.routeBusy) return
+        when (track.sample(position,accuracy,now)) {
+            Tracking.UNCERTAIN, Tracking.OFF_ROUTE -> return
+            Tracking.RECALCULATE -> {
+                voice.say(R.raw.fa_recalculate,"Recalculating route")
+                requestRoutes(position,current.destinationLat ?: return,current.destinationLng ?: return,true)
+                return
+            }
+            Tracking.ON_ROUTE -> Unit
+        }
+        val progress = track.progress / choice.line.length.coerceAtLeast(1.0) * choice.route.distance
+        val remaining = (choice.route.distance-progress).coerceAtLeast(0.0)
+        if (remaining < 26 && position.distance(choice.line.points.last()) < 35) {
+            cancelNavigation()
+            voice.say(R.raw.fa_end,"You have arrived")
+            _uiState.update { it.copy(statusToast = "به نزدیکی مقصد رسیدید") }
+            return
+        }
+        while (turnIndex < choice.steps.lastIndex && progress >= choice.turnAt[turnIndex] + 6) turnIndex++
+        val step = choice.steps.getOrNull(turnIndex)
+        val distance = ((choice.turnAt.getOrNull(turnIndex) ?: choice.route.distance)-progress).coerceAtLeast(0.0)
+        val text = formatInstruction(step?.copy(distance = distance),current.isEnglishVoice)
+        val delay = choice.delays.filter { it.along >= track.progress && it.report in current.activeReports }.sumOf { it.minutes }
+        val time = remaining * choice.route.duration / choice.route.distance / 60
+        _uiState.update { it.copy(nextManeuverText = text,
+            routeDistanceKm = (remaining/100).roundToInt()/10.0,
+            routeDurationMin = kotlin.math.ceil(time + delay).toInt().coerceAtLeast(1)) }
+        if (step != null && distance in 1.0..120.0 && now-lastSpeech >= 2500) {
+            val ahead = distance >= 75
+            val key = turnIndex*2 + if (ahead) 0 else 1
+            if (key > announced && (ahead || distance <= 45)) {
+                announced = key
+                lastSpeech = now
+                voice.say(prompt(step.maneuver,ahead),text)
+            }
+        }
+    }
+
+    private fun activate(choices: List<Choice>, selected: Int, navigating: Boolean) {
+        val choice = choices[selected]
+        tracker = RouteTracker(choice.line)
+        turnIndex = 1
+        announced = -1
+        val step = choice.steps.getOrNull(1)?.copy(distance = choice.steps.first().distance)
+        _uiState.update { it.copy(
+            choices = choices, selectedRoute = selected, routePoints = choice.points,
+            routeDistanceKm = choice.km, routeDurationMin = choice.minutes,
+            nextManeuverText = formatInstruction(step,it.isEnglishVoice),
+            isNavigating = navigating, routeBusy = false, statusToast = null
+        ) }
+    }
+
+    fun selectRoute(index: Int) {
+        val current = _uiState.value
+        if (!current.isNavigating && !current.routeBusy && index in current.choices.indices)
+            activate(current.choices,index,false)
+    }
+
+    fun toggleTraffic() {
+        _uiState.update { it.copy(showTraffic = !it.showTraffic) }
+        if (_uiState.value.showTraffic) refreshReports()
+    }
 
     fun previewDestination(destLat: Double, destLng: Double, destName: String) {
         val current = _uiState.value
@@ -432,93 +474,70 @@ class DashboardViewModel @Inject constructor(
         }
         searchJob?.cancel()
         routing?.cancel()
-        _uiState.update {
-            it.copy(
-                routePoints = emptyList(), routeDistanceKm = null, routeDurationMin = null,
-                searchResults = emptyList(),
-                destinationLat = destLat,
-                destinationLng = destLng,
-                destinationName = destName,
-                isNavigating = false,
-                statusToast = "محاسبه پیش‌نمایش مسیر..."
-            )
-        }
+        _uiState.update { it.copy(
+            choices = emptyList(), selectedRoute = 0, routePoints = emptyList(),
+            routeDistanceKm = null, routeDurationMin = null, searchResults = emptyList(),
+            destinationLat = destLat, destinationLng = destLng, destinationName = destName,
+            isNavigating = false, statusToast = null
+        ) }
+        requestRoutes(Point(current.lat,current.lng),destLat,destLng,false)
+    }
+
+    private fun requestRoutes(origin: Point, lat: Double, lng: Double, reroute: Boolean) {
+        _uiState.update { it.copy(routeBusy = true) }
         routing = viewModelScope.launch {
             try {
-                val coords = "${current.lng},${current.lat};$destLng,$destLat"
-                val response = osrmApi.getRoute(coords)
-                val route = response.routes.firstOrNull()
-
-                if (route == null) {
-                    _uiState.update {
-                        it.copy(
-                            statusToast = "مسیر مناسبی یافت نشد",
-                            routePoints = emptyList(),
-                            routeDistanceKm = null,
-                            routeDurationMin = null,
-                            nextManeuverText = null
-                        )
-                    }
-                    return@launch
-                }
-
-                val points = route.geometry.coordinates.map { Pair(it[1], it[0]) }
-                steps = route.legs.firstOrNull()?.steps.orEmpty()
-                secondsPerMeter = route.duration / route.distance.coerceAtLeast(1.0)
-                turnIndex = 1
-                announced = -1
-                val firstStep = steps.getOrNull(1)?.copy(distance = steps.first().distance)
-                val instruction = formatInstruction(firstStep, _uiState.value.isEnglishVoice)
-
-                _uiState.update {
-                    it.copy(
-                        routePoints = points,
-                        routeDistanceKm = (route.distance / 100.0).toInt() / 10.0,
-                        routeDurationMin = (route.duration / 60.0).toInt().coerceAtLeast(1),
-                        nextManeuverText = instruction,
-                        statusToast = "مسیر آماده شروع سفر است"
-                    )
+                val response = osrmApi.getRoute("${origin.lon},${origin.lat};$lng,$lat")
+                val reports = _uiState.value.activeReports
+                val choices = withContext(Dispatchers.Default) { rankedRoutes(response.routes,reports) }
+                if (choices.isEmpty()) throw IllegalStateException("No route")
+                activate(choices,0,reroute)
+                if (reroute) {
+                    lastSpeech = android.os.SystemClock.elapsedRealtime()
+                    voice.say(R.raw.fa_changed,"Route updated")
+                    _uiState.update { it.copy(statusToast = "سریع‌ترین مسیر جدید انتخاب شد") }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiState.update {
-                    it.copy(statusToast = "خطا در محاسبه مسیر")
-                }
+                _uiState.update { it.copy(routeBusy = false,
+                    nextManeuverText = if (reroute) "خارج از مسیر • تلاش دوباره با دریافت موقعیت" else null,
+                    statusToast = if (reroute) "مسیر جدید دریافت نشد؛ مسیر قبلی روی نقشه باقی ماند" else "مسیر پیدا نشد یا اتصال برقرار نیست") }
             }
         }
     }
 
     fun startTrip() {
-        if (_uiState.value.routePoints.size < 2) return
-        _uiState.update { it.copy(isNavigating = true, statusToast = "سفر آغاز شد") }
-        val name = _uiState.value.destinationName ?: "مقصد"
-        val isEn = _uiState.value.isEnglishVoice
-        val msg = if (isEn) "Navigation started to $name" else "مسیریابی به سمت $name آغاز شد"
-        tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "TRIP_START")
+        val current = _uiState.value
+        if (current.routePoints.size < 2) return
+        if (!current.fixed) {
+            _uiState.update { it.copy(statusToast = "منتظر موقعیت دقیق بمانید") }
+            return
+        }
+        _uiState.update { it.copy(isNavigating = true, statusToast = null) }
+        lastSpeech = android.os.SystemClock.elapsedRealtime()
+        voice.say(R.raw.fa_start,"Navigation started")
     }
 
     fun cancelNavigation() {
-        steps = emptyList()
-        tts?.stop()
+        tracker = null
+        voice.stop()
         routing?.cancel()
-        _uiState.update {
-            it.copy(
-                routePoints = emptyList(),
-                routeDistanceKm = null,
-                routeDurationMin = null,
-                nextManeuverText = null,
-                destinationLat = null,
-                destinationLng = null,
-                destinationName = null,
-                isNavigating = false,
-                statusToast = "مسیریابی لغو شد"
-            )
-        }
+        _uiState.update { it.copy(
+            choices = emptyList(), selectedRoute = 0, routePoints = emptyList(),
+            routeDistanceKm = null, routeDurationMin = null, nextManeuverText = null,
+            routeBusy = false, destinationLat = null, destinationLng = null,
+            destinationName = null, isNavigating = false, statusToast = null
+        ) }
     }
 
     private fun formatInstruction(step: OsrmStep?, isEn: Boolean): String {
         if (step == null) return if (isEn) "Continue straight" else "مستقیم به مسیر ادامه دهید"
         val dist = step.distance.toInt()
+        when(step.maneuver.type) {
+            "arrive" -> return if (isEn) "Destination in $dist meters" else "تا مقصد $dist متر"
+            "rotary","roundabout" -> return if (isEn) "In $dist meters, enter the roundabout" else "$dist متر دیگر وارد میدان شوید"
+            "exit rotary","exit roundabout" -> return if (isEn) "In $dist meters, exit the roundabout" else "$dist متر دیگر از میدان خارج شوید"
+        }
         val mod = step.maneuver.modifier ?: ""
         val dir = if (isEn) {
             when (mod) {
@@ -549,7 +568,7 @@ class DashboardViewModel @Inject constructor(
     override fun onCleared() {
         manager.removeUpdates(listener)
         expiry?.cancel()
-        tts?.shutdown()
+        voice.release()
         super.onCleared()
     }
 }
