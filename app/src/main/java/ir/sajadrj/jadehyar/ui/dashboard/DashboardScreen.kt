@@ -236,7 +236,7 @@ private fun DashboardContent(viewModel: DashboardViewModel, state: DashboardUiSt
                     boundsBuilder.include(LatLng(state.destinationLat,state.destinationLng))
                 state.choices.forEach { choice -> choice.points.forEach { boundsBuilder.include(LatLng(it.first,it.second)) } }
                 map.animateCamera(
-                    CameraUpdateFactory.newLatLngBounds(boundsBuilder.build(), (38*density).toInt(), (158*density).toInt(), (38*density).toInt(), cardHeight + (92*density).toInt()),
+                    CameraUpdateFactory.newLatLngBounds(boundsBuilder.build(), (38*density).toInt(), (if (state.travelMode == ir.sajadrj.jadehyar.navigation.TravelMode.WALK) 165*density else 215*density).toInt(), (38*density).toInt(), cardHeight + (92*density).toInt()),
                     1200
                 )
             } catch (_: Exception) {}

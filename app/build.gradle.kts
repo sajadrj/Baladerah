@@ -17,8 +17,8 @@ android {
         applicationId = "ir.sajadrj.jadehyar"
         minSdk = 28
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
         val localProps = Properties()
         val localPropsFile = rootProject.file("local.properties")
         if (localPropsFile.exists()) {

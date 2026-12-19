@@ -86,4 +86,13 @@ object AppModule {
             .build()
             .create(OsrmApi::class.java)
     }
+    @Provides
+    @Singleton
+    fun provideValhallaApi(client: OkHttpClient): ir.sajadrj.jadehyar.data.remote.ValhallaApi =
+        Retrofit.Builder()
+            .baseUrl("https://valhalla1.openstreetmap.de/")
+            .client(client)
+            .addConverterFactory(Json { ignoreUnknownKeys = true }.asConverterFactory("application/json".toMediaType()))
+            .build()
+            .create(ir.sajadrj.jadehyar.data.remote.ValhallaApi::class.java)
 }

@@ -49,6 +49,8 @@ data class DashboardUiState(
     val reportStatus: String = "در حال اتصال…",
     val reportError: Boolean = false,
     val searching: Boolean = false,
+    val travelMode: TravelMode = TravelMode.CAR,
+    val preferMainRoads: Boolean = false,
     val choices: List<Choice> = emptyList(),
     val selectedRoute: Int = 0,
     val showTraffic: Boolean = true,
@@ -85,12 +87,17 @@ class DashboardViewModel @Inject constructor(
     private val overpassApi: OverpassApi,
     private val photonApi: PhotonApi,
     private val osrmApi: OsrmApi,
+    private val valhallaApi: ir.sajadrj.jadehyar.data.remote.ValhallaApi,
     client: OkHttpClient,
     private val reports: dagger.Lazy<RoadReportRepository>
 ) : ViewModel() {
 
     private val voice = GuideVoice(context)
-    private val _uiState = MutableStateFlow(DashboardUiState(isEnglishVoice = voice.english,isNightMode = checkIsNightTime()))
+    private val routingPrefs = context.getSharedPreferences("route_options", Context.MODE_PRIVATE)
+    private val _uiState = MutableStateFlow(DashboardUiState(
+        travelMode = TravelMode.entries.firstOrNull { it.name == routingPrefs.getString("mode", null) } ?: TravelMode.CAR,
+        preferMainRoads = routingPrefs.getBoolean("main_roads", false),
+        isEnglishVoice = voice.english,isNightMode = checkIsNightTime()))
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
     val reportsEnabled = BuildConfig.SUPABASE_URL.isNotBlank() && BuildConfig.SUPABASE_ANON_KEY.isNotBlank()
@@ -209,7 +216,7 @@ class DashboardViewModel @Inject constructor(
         }
 
         if (offline.value) return
-        if (overSpeed) {
+        if (overSpeed && _uiState.value.travelMode != TravelMode.WALK) {
             triggerSpeedWarning(limit!!)
         }
 
@@ -323,7 +330,10 @@ class DashboardViewModel @Inject constructor(
                 val before = _uiState.value
                 _uiState.update { it.copy(activeReports = items, reportStatus = "متصل", reportError = false) }
                 if (!before.isNavigating && before.choices.isNotEmpty() && before.activeReports != items) {
-                    val updated = withContext(Dispatchers.Default) { rankedRoutes(before.choices.map { it.route },items) }
+                    val candidates = routeCandidates
+                    val updated = withContext(Dispatchers.Default) {
+                        rankedRoutes(candidates, items, before.travelMode, before.preferMainRoads)
+                    }
                     val current = _uiState.value
                     if (current.choices === before.choices && !current.isNavigating && updated.isNotEmpty()) {
                         val index = if (current.selectedRoute == 0) 0 else
@@ -393,6 +403,7 @@ class DashboardViewModel @Inject constructor(
     }
 
     private var routing: Job? = null
+    private var routeCandidates = emptyList<ir.sajadrj.jadehyar.data.remote.OsrmRoute>()
     private var tracker: RouteTracker? = null
     private var turnIndex = 1
     private var announced = -1
@@ -461,6 +472,18 @@ class DashboardViewModel @Inject constructor(
             activate(current.choices,index,false)
     }
 
+    fun setTravelOptions(mode: TravelMode, preferMain: Boolean) {
+        val current = _uiState.value
+        if (current.isNavigating || (current.travelMode == mode && current.preferMainRoads == preferMain)) return
+        routingPrefs.edit().putString("mode", mode.name).putBoolean("main_roads", preferMain).apply()
+        _uiState.update { it.copy(travelMode = mode, preferMainRoads = preferMain) }
+        if (offline.value) return
+        if (current.destinationLat != null && current.destinationLng != null && current.destinationName != null) {
+            if (current.fixed) previewDestination(current.destinationLat, current.destinationLng, current.destinationName)
+            else cancelNavigation()
+        }
+    }
+
     fun toggleTraffic() {
         _uiState.update { it.copy(showTraffic = !it.showTraffic) }
         if (_uiState.value.showTraffic) refreshReports()
@@ -485,17 +508,46 @@ class DashboardViewModel @Inject constructor(
 
     private fun requestRoutes(origin: Point, lat: Double, lng: Double, reroute: Boolean) {
         _uiState.update { it.copy(routeBusy = true) }
+        val options = _uiState.value
         routing = viewModelScope.launch {
             try {
-                val response = osrmApi.getRoute("${origin.lon},${origin.lat};$lng,$lat")
+                val destination = Point(lat, lng)
+                val mode = options.travelMode
+                val preferMain = options.preferMainRoads && mode != TravelMode.WALK
+                val routes = if (mode == TravelMode.CAR && !preferMain) {
+                    osrmApi.getRoute("${origin.lon},${origin.lat};$lng,$lat").routes
+                } else {
+                    try {
+                        valhallaApi.getRoute(valhallaRequest(origin, destination, mode, false)).routes
+                    } catch (e: Exception) {
+                        if (e is CancellationException || mode != TravelMode.CAR) throw e
+                        osrmApi.getRoute("${origin.lon},${origin.lat};$lng,$lat").routes
+                    }
+                }
+                val preferred = if (preferMain && routes.isNotEmpty()) {
+                    try {
+                        valhallaApi.getRoute(valhallaRequest(origin, destination, mode, true))
+                            .routes.firstOrNull()?.copy(favorsMainRoads = true)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        null
+                    }
+                } else null
+                val candidates = if (preferred == null) routes else {
+                    val matching = routes.any { it.geometry == preferred.geometry }
+                    if (matching) routes.map { route ->
+                        if (route.geometry == preferred.geometry) route.copy(favorsMainRoads = true) else route
+                    } else routes + preferred
+                }
                 val reports = _uiState.value.activeReports
-                val choices = withContext(Dispatchers.Default) { rankedRoutes(response.routes,reports) }
+                val choices = withContext(Dispatchers.Default) { rankedRoutes(candidates, reports, mode, preferMain) }
                 if (choices.isEmpty()) throw IllegalStateException("No route")
+                routeCandidates = candidates
                 activate(choices,0,reroute)
                 if (reroute) {
                     lastSpeech = android.os.SystemClock.elapsedRealtime()
                     voice.say(R.raw.fa_changed,"Route updated")
-                    _uiState.update { it.copy(statusToast = "سریع‌ترین مسیر جدید انتخاب شد") }
+                    _uiState.update { it.copy(statusToast = "مسیر جدید انتخاب شد") }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -519,6 +571,7 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun cancelNavigation() {
+        routeCandidates = emptyList()
         tracker = null
         voice.stop()
         routing?.cancel()

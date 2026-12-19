@@ -2,6 +2,8 @@ package ir.sajadrj.jadehyar.data.remote
 
 import kotlinx.serialization.Serializable
 import retrofit2.http.GET
+import retrofit2.http.Headers
+import kotlinx.serialization.Transient
 import retrofit2.http.Path
 import retrofit2.http.Query
 
@@ -53,6 +55,12 @@ interface OsrmApi {
     ): OsrmResponse
 }
 
+interface ValhallaApi {
+    @Headers("X-Client-Id: ir.sajadrj.jadehyar")
+    @GET("route")
+    suspend fun getRoute(@Query("json") request: String): OsrmResponse
+}
+
 @Serializable
 data class OsrmResponse(
     val routes: List<OsrmRoute> = emptyList()
@@ -63,7 +71,8 @@ data class OsrmRoute(
     val distance: Double, // متر
     val duration: Double, // ثانیه
     val geometry: OsrmGeometry,
-    val legs: List<OsrmLeg> = emptyList()
+    val legs: List<OsrmLeg> = emptyList(),
+    @Transient val favorsMainRoads: Boolean = false
 )
 
 @Serializable
