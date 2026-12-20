@@ -1,5 +1,8 @@
 # Baladerah · JadehYar
 
+<p align="center"><img src="https://github.com/user-attachments/assets/6c7fd7d2-3b9a-425d-92ca-f404c28359be" width="96" alt="JadehYar app icon"></p>
+
+
 [فارسی](#fa) · [Source code](app/src/main/java/ir/sajadrj/jadehyar/ui/dashboard/DashboardScreen.kt)
 
 An Android road map for choosing a destination and checking road reports. The dashboard combines location controls with day and night map styles.
